@@ -45,6 +45,7 @@ section{margin-top:34px}section>h2{margin-bottom:12px}
 .room .t{display:block;height:12px;background:var(--tint);border-radius:9px;overflow:hidden}.room .t i{display:block;height:100%;background:var(--teal)}
 nav .out{margin-top:auto;border:1.5px solid #ffffff80;border-radius:8px;background:none;color:#fff;font-weight:600;min-height:44px;cursor:pointer}nav .out:hover{background:var(--teal2)}
 .top-m{display:none}
+#newtypes{display:grid;gap:14px}#newtypes:empty{display:none}.newtype{display:grid;gap:10px;justify-items:start;border:1.5px dashed var(--teal);border-radius:10px;padding:12px}.newtype .grid{width:100%}
 
 /* tables */
 .scroll{overflow-x:auto}

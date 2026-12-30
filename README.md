@@ -23,7 +23,7 @@ Never write the connection string in the code or in this repository.
 Install Node.js 22, copy `.env.example` to `.env`, fill in `MONGODB_URI`, then run `npm install` and `npm start`. Open http://localhost:3000.
 
 ## Good to know
-- Each branch has a number of single, double and triple rooms. Every student who is staying takes one bed of their room type; a full type cannot be picked. A new form takes no bed until the student is admitted.
+- Each branch has a number of single, double and triple rooms, and of any room type the admin adds (Branches > Room types). Every student who is staying takes one bed of their room type; a full type cannot be picked. A new form takes no bed until the student is admitted.
 - To change the admin password, open Settings > Change password. The old password is needed.
 - Aadhaar photos and documents are stored in MongoDB, so they use its storage space.
 - The fee is added automatically every month. A changed fee applies from the current month; months with a payment do not change.

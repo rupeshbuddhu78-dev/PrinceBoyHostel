@@ -1,11 +1,10 @@
 'use strict';
 const $ = (i) => document.getElementById(i), f = $('f'), url = '/api/join/' + location.pathname.split('/').pop();
 const fail = (m) => { $('err').textContent = m; $('err').hidden = !m; };
-const ROOM = { single: 'Single room (1 person)', double: 'Double room (2 people)', triple: 'Triple room (3 people)' };
 let branches = [];
 function rooms() { // room types of the chosen branch
   const l = branches.find((b) => b.id === +$('branch').value)?.rooms || [], free = l.some((r) => !r.full);
-  $('room').replaceChildren(new Option('Select room type', ''), ...l.map((r) => { const o = new Option(ROOM[r.type] + (r.full ? ': full' : ''), r.type); o.disabled = r.full; return o; }));
+  $('room').replaceChildren(new Option('Select room type', ''), ...l.map((r) => { const o = new Option(`${r.name} (${r.beds} ${r.beds === 1 ? 'person' : 'people'})` + (r.full ? ': full' : ''), r.type); o.disabled = r.full; return o; }));
   $('room').required = free; $('roombox').hidden = !free; $('allfull').hidden = !l.length || free;
 }
 $('branch').onchange = rooms;

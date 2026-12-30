@@ -92,18 +92,29 @@ const aadhaar = (v, required) => {
 };
 const branchId = async (v) => { const b = await one('branches', v); if (!b) throw new Bad('Select a branch'); return b.id; };
 const planId = async (v) => (v ? (await one('plans', v))?.id ?? null : null);
-// Room types and the number of beds in one room. A branch stores how many rooms it has of each.
-const ROOMS = { single: 1, double: 2, triple: 3 };
+// Room types and the number of beds in one room. Three are built in and the admin can add more
+// (id "r" and a number). A branch stores how many rooms it has of each, under the type's id.
+const BASIC = [{ id: 'single', name: 'Single room', beds: 1 }, { id: 'double', name: 'Double room', beds: 2 }, { id: 'triple', name: 'Triple room', beds: 3 }];
+const roomTypes = async () => [...BASIC, ...(await all('room_types')).map((t) => ({ id: 'r' + t.id, name: t.name, beds: t.beds, own: true })).sort((a, b) => a.beds - b.beds || byName(a, b))];
 const taken = async (branch_id, room_type) => (await all('students', { branch_id, room_type, status: 'active' }, { name: 1 })).length;
-const roomTypeOr = (v) => { const t = text(v, 10); if (t && !Object.hasOwn(ROOMS, t)) throw new Bad('Select a room type'); return t; };
+const findType = async (v) => { const t = (await roomTypes()).find((x) => x.id === text(v, 20)); if (!t) throw new Bad('Select a room type'); return t; };
+const roomTypeOr = async (v) => (text(v, 20) ? (await findType(v)).id : '');
 // Only active students take up a bed. `old` is the student before an edit: they may keep the bed they have.
 async function roomType(v, branch_id, old) {
-  const t = roomTypeOr(v); if (!t) return '';
-  if (old?.status === 'active' && old.branch_id === branch_id && old.room_type === t) return t;
+  if (!text(v, 20)) return '';
+  const t = await findType(v);
+  if (old?.status === 'active' && old.branch_id === branch_id && old.room_type === t.id) return t.id;
   const b = await one('branches', branch_id);
-  if (!b[t]) throw new Bad(`${b.name} has no ${t} rooms`);
-  if (await taken(branch_id, t) >= b[t] * ROOMS[t]) throw new Bad(`All ${t} rooms in ${b.name} are full`, 409);
-  return t;
+  if (!b[t.id]) throw new Bad(`${b.name} has no rooms of the type ${t.name}`);
+  if (await taken(branch_id, t.id) >= b[t.id] * t.beds) throw new Bad(`${t.name}: all beds in ${b.name} are full`, 409);
+  return t.id;
+}
+// Checks a room type made by the admin. `id` is the type being edited.
+function typeRow(b, types, id) {
+  const name = need(b.name, 'Room type name', 40), beds = Number(b.beds);
+  if (!Number.isInteger(beds) || beds < 1 || beds > 50) throw new Bad(`${name}: beds in one room must be between 1 and 50`);
+  if (types.some((t) => t.id !== id && t.name.toLowerCase() === name.toLowerCase())) throw new Bad(`The room type ${name} already exists`);
+  return { name, beds };
 }
 const student = async (id) => { const s = await one('students', id); if (!s) throw new Bad('Student not found', 404); return s; };
 
@@ -256,7 +267,7 @@ const open = {
     return { ok: true };
   },
 };
-const offered = (b) => Promise.all(Object.keys(ROOMS).filter((t) => b[t]).map(async (t) => ({ type: t, full: await taken(b.id, t) >= b[t] * ROOMS[t] })));
+const offered = async (b) => Promise.all((await roomTypes()).filter((t) => b[t.id]).map(async (t) => ({ type: t.id, name: t.name, beds: t.beds, full: await taken(b.id, t.id) >= b[t.id] * t.beds })));
 const joinOk = async (t) => { if (t !== await setting('join_token')) throw new Bad('This link is no longer active. Please ask the hostel for a new one.', 404); };
 
 /* ---------- API: admin only ---------- */
@@ -264,29 +275,33 @@ const CHANGED = 'This fee was just changed. Please try again';
 const count = (v, label) => { const n = Number(v || 0); if (!Number.isInteger(n) || n < 0 || n > 2000) throw new Bad(`${label}: enter a whole number`); return n; };
 async function branchRow(b, id) {
   const r = { name: need(b.name, 'Branch name', 80), address: text(b.address, 300), phone: phone(b.phone, 'Branch phone', false) };
-  let beds = 0;
-  for (const [t, size] of Object.entries(ROOMS)) {
-    r[t] = count(b[t], `Number of ${t} rooms`); beds += r[t] * size;
-    const n = id ? await taken(Number(id), t) : 0;
-    if (n > r[t] * size) throw new Bad(`${n} students are staying in ${t} rooms, so ${r[t]} rooms are not enough`);
+  const types = await roomTypes(), fresh = [];
+  for (const t of types) {
+    r[t.id] = count(b[t.id], t.name);
+    const n = id ? await taken(Number(id), t.id) : 0;
+    if (n > r[t.id] * t.beds) throw new Bad(`${t.name}: ${n} students are staying, so ${r[t.id]} rooms are not enough`);
   }
-  if (beds || !id) r.beds = beds; // branches made before room types keep their old bed total
+  // Room types typed in the branch form itself. All are checked before any is saved.
+  for (const x of Array.isArray(b.new_types) ? b.new_types.slice(0, 20) : []) fresh.push({ ...typeRow(x, [...types, ...fresh]), rooms: count(x.rooms, 'Number of rooms') });
+  for (const { rooms, ...x } of fresh) r['r' + await insert('room_types', x)] = rooms;
+  if (!id || types.some((t) => r[t.id]) || fresh.length) r.beds = 0; // a branch made before room types keeps its old bed total
   return r;
 }
 const planRow = async (b) => {
-  const r = { branch_id: b.branch_id ? await branchId(b.branch_id) : null, room_type: roomTypeOr(b.room_type), name: need(b.name, 'Plan name', 80), rent: money(b.rent, 'Room rent'), mess: money(b.mess, 'Mess'), other: money(b.other, 'Other charges'), deposit: money(b.deposit, 'Deposit') };
+  const r = { branch_id: b.branch_id ? await branchId(b.branch_id) : null, room_type: await roomTypeOr(b.room_type), name: need(b.name, 'Plan name', 80), rent: money(b.rent, 'Room rent'), mess: money(b.mess, 'Mess'), other: money(b.other, 'Other charges'), deposit: money(b.deposit, 'Deposit') };
   if (!(r.rent + r.mess + r.other)) throw new Bad('The monthly fee cannot be 0');
   return r;
 };
 const admin = {
   'GET /api/all': async () => {
     await ensureCharges();
-    const [set, branches, plans, students, documents, charges] = await Promise.all([all('settings'), all('branches'), all('plans'), all('students'), all('documents', {}, { data: 0 }), all('charges')]);
+    const [types, set, branches, plans, students, documents, charges] = await Promise.all([roomTypes(), all('settings'), all('branches'), all('plans'), all('students'), all('documents', {}, { data: 0 }), all('charges')]);
     const get = (k) => set.find((x) => x.id === k)?.value;
     return {
       today: today(),
       settings: { hostel: get('hostel'), due_day: get('due_day'), join_token: get('join_token') },
-      branches: branches.map((b) => ({ single: 0, double: 0, triple: 0, ...b })).sort(byName),
+      room_types: types,
+      branches: branches.map((b) => ({ ...b, beds: types.reduce((n, t) => n + (b[t.id] || 0) * t.beds, 0) || b.beds })).sort(byName),
       plans: plans.map((p) => ({ room_type: '', ...p, amount: p.rent + p.mess + p.other })).sort(byName),
       students: students.map((s) => ({ room_type: '', ...s, aadhaar: s.aadhaar && s.aadhaar.slice(-4) })).sort(byName),
       documents: documents.sort((a, b) => a.id - b.id),
@@ -299,6 +314,19 @@ const admin = {
   'DELETE /api/branches/:id': async (req, res, id) => {
     if (await col('students').findOne({ branch_id: Number(id) })) throw new Bad('This branch has students (including past ones), so it cannot be deleted', 409);
     await col('plans').deleteMany({ branch_id: Number(id) }); await remove('branches', id); return { ok: true };
+  },
+  'POST /api/room-types': async (req) => ({ id: await insert('room_types', typeRow(await json(req), await roomTypes())) }),
+  'PUT /api/room-types/:id': async (req, res, id) => {
+    const types = await roomTypes(), key = 'r' + Number(id); if (!types.some((t) => t.id === key)) throw new Bad('Room type not found', 404);
+    const row = typeRow(await json(req), types, key);
+    for (const b of await all('branches')) { const n = await taken(b.id, key); if (n > (b[key] || 0) * row.beds) throw new Bad(`${n} students are staying in these rooms in ${b.name}, so ${row.beds} beds per room are not enough`); }
+    await update('room_types', id, row); return { ok: true };
+  },
+  'DELETE /api/room-types/:id': async (req, res, id) => {
+    const key = 'r' + Number(id), b = (await all('branches')).find((x) => x[key]);
+    if (b) throw new Bad(`${b.name} has rooms of this type. Set them to 0 in that branch first`, 409);
+    if (await col('plans').findOne({ room_type: key })) throw new Bad('A fee plan uses this room type. Change or delete that plan first', 409);
+    await col('students').updateMany({ room_type: key }, { $set: { room_type: '' } }); await remove('room_types', id); return { ok: true };
   },
   'POST /api/plans': async (req) => ({ id: await insert('plans', await planRow(await json(req))) }),
   'PUT /api/plans/:id': async (req, res, id) => { if (!await update('plans', id, await planRow(await json(req)))) throw new Bad('Plan not found', 404); return { ok: true }; },
