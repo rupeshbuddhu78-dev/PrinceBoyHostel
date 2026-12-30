@@ -14,7 +14,7 @@ api('GET', url).then((d) => {
   if (!d.branches.length) throw new Error('No branches have been added yet. Please contact the hostel.');
   for (const t of d.docs) { // documents the hostel has added itself
     const l = document.createElement('label'), n = document.createElement('span'), i = document.createElement('input');
-    l.className = 'pick'; n.textContent = t.name; i.type = 'file'; i.name = t.id; i.accept = 'image/*,application/pdf'; l.append(n, i); $('docs').append(l);
+    l.className = 'pick'; n.textContent = t.name; i.type = 'file'; i.name = t.id; i.accept = 'image/*,.heic,.heif,application/pdf'; l.append(n, i); $('docs').append(l);
   }
   $('branch').append(new Option('Select branch', ''), ...d.branches.map((b) => new Option(b.name + (b.address ? ', ' + b.address : ''), b.id)));
   if (d.branches.length === 1) $('branch').value = d.branches[0].id;
@@ -24,7 +24,7 @@ api('GET', url).then((d) => {
 f.addEventListener('change', (e) => {
   if (e.target.type !== 'file') return;
   const box = e.target.closest('label'), file = e.target.files[0]; box.querySelector('img')?.remove();
-  if (file?.type.startsWith('image/')) { const i = new Image(); i.alt = ''; i.src = URL.createObjectURL(file); box.append(i); }
+  if (file?.type.startsWith('image/')) { const i = new Image(); i.alt = ''; i.onerror = () => i.remove(); i.src = URL.createObjectURL(file); box.append(i); }
 });
 f.onsubmit = async (e) => {
   e.preventDefault(); fail('');

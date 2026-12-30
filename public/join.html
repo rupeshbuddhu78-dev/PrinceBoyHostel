@@ -19,10 +19,10 @@
 <label><span>Mobile number *</span><input name="guardian_phone" type="tel" inputmode="numeric" maxlength="16" required></label></div></fieldset>
 <fieldset><legend>Aadhaar and documents</legend><div class="grid" id="docs">
 <label class="wide"><span>Aadhaar number (12 digits) *</span><input name="aadhaar" inputmode="numeric" maxlength="14" autocomplete="off" required></label>
-<label class="pick"><span>Aadhaar front *</span><input type="file" name="aadhaar_front" accept="image/*,application/pdf" required></label>
-<label class="pick"><span>Aadhaar back</span><input type="file" name="aadhaar_back" accept="image/*,application/pdf"></label>
-<label class="pick"><span>Your photo</span><input type="file" name="photo" accept="image/*"></label>
-<label class="pick"><span>Other document (college ID etc.)</span><input type="file" name="other" accept="image/*,application/pdf"></label></div></fieldset>
+<label class="pick"><span>Aadhaar front *</span><input type="file" name="aadhaar_front" accept="image/*,.heic,.heif,application/pdf" required></label>
+<label class="pick"><span>Aadhaar back</span><input type="file" name="aadhaar_back" accept="image/*,.heic,.heif,application/pdf"></label>
+<label class="pick"><span>Your photo</span><input type="file" name="photo" accept="image/*,.heic,.heif"></label>
+<label class="pick"><span>Other document (college ID etc.)</span><input type="file" name="other" accept="image/*,.heic,.heif,application/pdf"></label></div></fieldset>
 <label class="check"><input type="checkbox" name="consent" value="yes" required><span>I agree that the hostel may keep my details and Aadhaar documents for my stay.</span></label>
 <p class="err" id="err" role="alert" hidden></p>
 <button class="btn main" id="send">Submit form</button></form></main>

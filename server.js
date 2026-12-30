@@ -155,7 +155,7 @@ const docTypes = async () => [...BASIC_DOCS, ...(await all('doc_types')).sort((a
 
 // Files go to Cloudinary as "authenticated": their address works only with a signature, which is
 // kept in MongoDB and never sent to a browser. Pages load files from /documents/:id after login.
-const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'application/pdf': 'pdf' };
+const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/avif': 'avif', 'image/gif': 'gif', 'application/pdf': 'pdf' };
 async function cloud(action, params) {
   if (!CLOUD.name || !CLOUD.key || !CLOUD.secret) throw new Bad('Cloudinary is not fully set up: add all three CLOUDINARY settings in the hosting settings', 503);
   const body = new FormData(); for (const [k, v] of Object.entries(params)) body.append(k, v);
@@ -171,8 +171,9 @@ async function cloud(action, params) {
   return d;
 }
 async function cloudPut(d) {
-  const r = await cloud('upload', { file: new Blob([d.data], { type: d.mime }), type: 'authenticated', public_id: `${DB_NAME}/${newToken(16)}` });
-  return { url: r.secure_url, public_id: r.public_id };
+  const jpg = !EXT[d.mime]; // browsers cannot show HEIC and TIFF, so Cloudinary turns these into JPG
+  const r = await cloud('upload', { ...(jpg && { format: 'jpg' }), file: new Blob([d.data], { type: d.mime }), type: 'authenticated', public_id: `${DB_NAME}/${newToken(16)}` });
+  return { url: r.secure_url, public_id: r.public_id, ...(jpg && { mime: 'image/jpeg' }) };
 }
 const cloudDrop = (d) => (d.public_id ? cloud('destroy', { public_id: d.public_id, type: 'authenticated', invalidate: 'true' }) : null);
 async function cloudGet(d) {
@@ -190,6 +191,14 @@ function sniff(b) {
   if (b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
   if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
   if (b.toString('latin1', 0, 5) === '%PDF-') return 'application/pdf';
+  if (b.toString('latin1', 4, 8) === 'ftyp') { // iPhone photos (HEIC) and AVIF
+    const brands = b.toString('latin1', 8, Math.min(b.length, b.readUInt32BE(0), 80));
+    if (/avi[fs]/.test(brands)) return 'image/avif';
+    if (/hei[cxms]|hev[cxms]|mif1|msf1/.test(brands)) return 'image/heic';
+  }
+  if (/^GIF8[79]a/.test(b.toString('latin1', 0, 6))) return 'image/gif';
+  if (/^(II\*\0|MM\0\*)/.test(b.toString('latin1', 0, 4))) return 'image/tiff';
+  if (b.toString('latin1', 0, 2) === 'BM' && b.readUInt32LE(6) === 0) return 'image/bmp';
   return null;
 }
 async function readDocs(form) {
@@ -200,7 +209,7 @@ async function readDocs(form) {
     if (f.size > MAX_FILE) throw new Bad(`${label}: file must be smaller than 5 MB`);
     const buf = Buffer.from(await f.arrayBuffer());
     const type = sniff(buf);
-    if (!type) throw new Bad(`${label}: only JPG, PNG, WEBP or PDF files are allowed`);
+    if (!type) throw new Bad(`${label}: only photos (JPG, PNG, WEBP, HEIC, AVIF, GIF, BMP, TIFF) or PDF files are allowed`);
     docs.push({ kind, label, mime: type, data: buf });
   }
   return docs;
