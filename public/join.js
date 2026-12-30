@@ -1,11 +1,21 @@
 'use strict';
 const $ = (i) => document.getElementById(i), f = $('f'), url = '/api/join/' + location.pathname.split('/').pop();
 const fail = (m) => { $('err').textContent = m; $('err').hidden = !m; };
+const ROOM = { single: 'Single room (1 person)', double: 'Double room (2 people)', triple: 'Triple room (3 people)' };
+let branches = [];
+function rooms() { // room types of the chosen branch
+  const l = branches.find((b) => b.id === +$('branch').value)?.rooms || [], free = l.some((r) => !r.full);
+  $('room').replaceChildren(new Option('Select room type', ''), ...l.map((r) => { const o = new Option(ROOM[r.type] + (r.full ? ': full' : ''), r.type); o.disabled = r.full; return o; }));
+  $('room').required = free; $('roombox').hidden = !free; $('allfull').hidden = !l.length || free;
+}
+$('branch').onchange = rooms;
 api('GET', url).then((d) => {
+  branches = d.branches;
   $('hostel').textContent = d.hostel; document.title = d.hostel;
   if (!d.branches.length) throw new Error('No branches have been added yet. Please contact the hostel.');
-    $('branch').append(new Option('Select branch', ''), ...d.branches.map((b) => new Option(b.name + (b.address ? ', ' + b.address : ''), b.id)));
+  $('branch').append(new Option('Select branch', ''), ...d.branches.map((b) => new Option(b.name + (b.address ? ', ' + b.address : ''), b.id)));
   if (d.branches.length === 1) $('branch').value = d.branches[0].id;
+  rooms();
   f.hidden = false;
 }).catch((e) => { $('closed').textContent = e.message; $('closed').hidden = false; });
 f.addEventListener('change', (e) => {

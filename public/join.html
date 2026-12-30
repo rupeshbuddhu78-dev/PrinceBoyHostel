@@ -3,7 +3,9 @@
 <main><div id="done" class="empty" hidden><h2>Your form has been submitted</h2><p>The hostel has received your details. They will contact you on WhatsApp.</p></div>
 <p id="closed" class="err" hidden></p>
 <form id="f" hidden novalidate>
-<fieldset><legend>Hostel branch</legend><label><span>Select branch *</span><select name="branch_id" id="branch" required></select></label></fieldset>
+<fieldset><legend>Hostel branch</legend><label><span>Select branch *</span><select name="branch_id" id="branch" required></select></label>
+<label id="roombox" hidden style="margin-top:14px"><span>Room type *</span><select name="room_type" id="room"></select></label>
+<p id="allfull" class="warn" style="margin-top:14px" hidden>All rooms in this branch are full right now. You can still send the form, and the hostel will contact you.</p></fieldset>
 <fieldset><legend>Your details</legend><div class="grid">
 <label class="wide"><span>Full name (as on Aadhaar) *</span><input name="name" autocomplete="name" maxlength="80" required></label>
 <label><span>WhatsApp number *</span><input name="whatsapp" type="tel" inputmode="numeric" autocomplete="tel" maxlength="16" required></label>

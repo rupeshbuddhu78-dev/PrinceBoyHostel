@@ -92,6 +92,19 @@ const aadhaar = (v, required) => {
 };
 const branchId = async (v) => { const b = await one('branches', v); if (!b) throw new Bad('Select a branch'); return b.id; };
 const planId = async (v) => (v ? (await one('plans', v))?.id ?? null : null);
+// Room types and the number of beds in one room. A branch stores how many rooms it has of each.
+const ROOMS = { single: 1, double: 2, triple: 3 };
+const taken = async (branch_id, room_type) => (await all('students', { branch_id, room_type, status: 'active' }, { name: 1 })).length;
+const roomTypeOr = (v) => { const t = text(v, 10); if (t && !Object.hasOwn(ROOMS, t)) throw new Bad('Select a room type'); return t; };
+// Only active students take up a bed. `old` is the student before an edit: they may keep the bed they have.
+async function roomType(v, branch_id, old) {
+  const t = roomTypeOr(v); if (!t) return '';
+  if (old?.status === 'active' && old.branch_id === branch_id && old.room_type === t) return t;
+  const b = await one('branches', branch_id);
+  if (!b[t]) throw new Bad(`${b.name} has no ${t} rooms`);
+  if (await taken(branch_id, t) >= b[t] * ROOMS[t]) throw new Bad(`All ${t} rooms in ${b.name} are full`, 409);
+  return t;
+}
 const student = async (id) => { const s = await one('students', id); if (!s) throw new Bad('Student not found', 404); return s; };
 
 /* ---------- monthly fees ---------- */
@@ -111,7 +124,8 @@ async function fillMonths(s, now) {
 async function syncCharges(s, old) {
   if (s.status !== 'active') return;
   const c = col('charges'), now = thisMonth();
-  await c.deleteMany({ student_id: s.id, month: { $ne: 'deposit', $lt: s.fee_start }, paid: 0 });
+  // Only a later start month removes fees. Dues from an earlier stay are kept.
+  if (old) await c.deleteMany({ student_id: s.id, month: { $ne: 'deposit', $gte: old.fee_start, $lt: s.fee_start }, paid: 0 });
   if (s.monthly_fee !== old?.monthly_fee) await c.updateMany({ student_id: s.id, month: { $ne: 'deposit', $gte: now }, paid: 0 }, { $set: { amount: s.monthly_fee } });
   await fillMonths({ ...s, billed_to: '' }, now);
   if (s.deposit > 0) await addCharge(s.id, 'deposit', s.deposit);
@@ -150,7 +164,7 @@ async function createStudent(row, docs) {
   const id = await insert('students', { ...BLANK, ...row });
   try { await addDocs(id, docs); await syncCharges(await student(id)); return id; } catch (e) { await dropStudent(id).catch(() => {}); throw e; }
 }
-const BLANK = { aadhaar: '', room: '', plan_id: null, monthly_fee: 0, deposit: 0, join_date: '', fee_start: '', leave_date: '', billed_to: '' };
+const BLANK = { aadhaar: '', room: '', room_type: '', plan_id: null, monthly_fee: 0, deposit: 0, join_date: '', fee_start: '', leave_date: '', billed_to: '' };
 
 async function personal(b, strict) {
   return {
@@ -160,11 +174,11 @@ async function personal(b, strict) {
     address: strict ? need(b.address, 'Address', 300) : text(b.address, 300), institute: text(b.institute, 120),
   };
 }
-async function stay(b) {
+async function stay(b, old) {
   const join_date = dateOr(b.join_date, 'Joining date') || today();
   const fee_start = text(b.fee_start, 7) || thisMonth();
-  if (!isMonth(fee_start) || fee_start < addMonth(thisMonth(), -36) || fee_start > addMonth(thisMonth(), 12)) throw new Bad('The fee start month is not valid');
-  return { room: text(b.room, 20), plan_id: await planId(b.plan_id), monthly_fee: money(b.monthly_fee, 'Monthly fee'), deposit: money(b.deposit, 'Security deposit'), join_date, fee_start };
+  if (fee_start !== old?.fee_start && (!isMonth(fee_start) || fee_start < addMonth(thisMonth(), -36) || fee_start > addMonth(thisMonth(), 12))) throw new Bad('The fee start month is not valid');
+  return { room: text(b.room, 20), room_type: await roomType(b.room_type, await branchId(b.branch_id), old), plan_id: await planId(b.plan_id), monthly_fee: money(b.monthly_fee, 'Monthly fee'), deposit: money(b.deposit, 'Security deposit'), join_date, fee_start };
 }
 /* ---------- auth ---------- */
 const hashPw = (pw, salt) => new Promise((ok, no) => crypto.scrypt(pw, salt, 64, (e, k) => (e ? no(e) : ok(k.toString('hex')))));
@@ -227,25 +241,40 @@ const open = {
     clear(); await startSession(req, res); return { ok: true };
   },
   'POST /api/logout': async (req, res) => { const t = cookie(req); if (t) await col('sessions').deleteOne({ _id: sha(t) }); res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; },
-  'GET /api/join/:token': async (req, res, token) => { await joinOk(token); return { hostel: await setting('hostel'), branches: (await all('branches', {}, { name: 1, address: 1 })).sort(byName) }; },
+  'GET /api/join/:token': async (req, res, token) => { await joinOk(token); return { hostel: await setting('hostel'), branches: await Promise.all((await all('branches')).sort(byName).map(async (b) => ({ id: b.id, name: b.name, address: b.address, rooms: await offered(b) }))) }; },
   'POST /api/join/:token': async (req, res, token) => {
     await joinOk(token); limit(req, 'join', 40, 60);
     const f = await form(req), b = fields(f);
     if (b.consent !== 'yes') throw new Bad('Please tick the consent box');
-    const row = { ...await personal(b, true), aadhaar: aadhaar(b.aadhaar, true), status: 'pending', source: 'link', created: new Date().toISOString() };
+    const who = await personal(b, true), rooms = await offered(await one('branches', who.branch_id));
+    // The choice is a wish: the bed is taken only when the admin admits the student.
+    const room_type = rooms.some((r) => !r.full) ? await roomType(need(b.room_type, 'Room type'), who.branch_id) : '';
+    const row = { ...who, room_type, aadhaar: aadhaar(b.aadhaar, true), status: 'pending', source: 'link', created: new Date().toISOString() };
     const docs = await readDocs(f);
     if (!docs.some((d) => d.kind === 'aadhaar_front')) throw new Bad('A photo of the Aadhaar card (front) is required');
     await createStudent(row, docs);
     return { ok: true };
   },
 };
+const offered = (b) => Promise.all(Object.keys(ROOMS).filter((t) => b[t]).map(async (t) => ({ type: t, full: await taken(b.id, t) >= b[t] * ROOMS[t] })));
 const joinOk = async (t) => { if (t !== await setting('join_token')) throw new Bad('This link is no longer active. Please ask the hostel for a new one.', 404); };
 
 /* ---------- API: admin only ---------- */
 const CHANGED = 'This fee was just changed. Please try again';
-const branchRow = (b) => ({ name: need(b.name, 'Branch name', 80), address: text(b.address, 300), phone: phone(b.phone, 'Branch phone', false), beds: money(b.beds, 'Number of beds') });
+const count = (v, label) => { const n = Number(v || 0); if (!Number.isInteger(n) || n < 0 || n > 2000) throw new Bad(`${label}: enter a whole number`); return n; };
+async function branchRow(b, id) {
+  const r = { name: need(b.name, 'Branch name', 80), address: text(b.address, 300), phone: phone(b.phone, 'Branch phone', false) };
+  let beds = 0;
+  for (const [t, size] of Object.entries(ROOMS)) {
+    r[t] = count(b[t], `Number of ${t} rooms`); beds += r[t] * size;
+    const n = id ? await taken(Number(id), t) : 0;
+    if (n > r[t] * size) throw new Bad(`${n} students are staying in ${t} rooms, so ${r[t]} rooms are not enough`);
+  }
+  if (beds || !id) r.beds = beds; // branches made before room types keep their old bed total
+  return r;
+}
 const planRow = async (b) => {
-  const r = { branch_id: b.branch_id ? await branchId(b.branch_id) : null, name: need(b.name, 'Plan name', 80), rent: money(b.rent, 'Room rent'), mess: money(b.mess, 'Mess'), other: money(b.other, 'Other charges'), deposit: money(b.deposit, 'Deposit') };
+  const r = { branch_id: b.branch_id ? await branchId(b.branch_id) : null, room_type: roomTypeOr(b.room_type), name: need(b.name, 'Plan name', 80), rent: money(b.rent, 'Room rent'), mess: money(b.mess, 'Mess'), other: money(b.other, 'Other charges'), deposit: money(b.deposit, 'Deposit') };
   if (!(r.rent + r.mess + r.other)) throw new Bad('The monthly fee cannot be 0');
   return r;
 };
@@ -257,16 +286,16 @@ const admin = {
     return {
       today: today(),
       settings: { hostel: get('hostel'), due_day: get('due_day'), join_token: get('join_token') },
-      branches: branches.sort(byName),
-      plans: plans.map((p) => ({ ...p, amount: p.rent + p.mess + p.other })).sort(byName),
-      students: students.map((s) => ({ ...s, aadhaar: s.aadhaar && s.aadhaar.slice(-4) })).sort(byName),
+      branches: branches.map((b) => ({ single: 0, double: 0, triple: 0, ...b })).sort(byName),
+      plans: plans.map((p) => ({ room_type: '', ...p, amount: p.rent + p.mess + p.other })).sort(byName),
+      students: students.map((s) => ({ room_type: '', ...s, aadhaar: s.aadhaar && s.aadhaar.slice(-4) })).sort(byName),
       documents: documents.sort((a, b) => a.id - b.id),
       charges: charges.map(({ payments, ...c }) => c).sort((a, b) => a.month.localeCompare(b.month)),
       payments: charges.flatMap((c) => c.payments.map((p) => ({ ...p, charge_id: c.id }))).sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id),
     };
   },
-  'POST /api/branches': async (req) => ({ id: await insert('branches', branchRow(await json(req))) }),
-  'PUT /api/branches/:id': async (req, res, id) => { if (!await update('branches', id, branchRow(await json(req)))) throw new Bad('Branch not found', 404); return { ok: true }; },
+  'POST /api/branches': async (req) => ({ id: await insert('branches', await branchRow(await json(req))) }),
+  'PUT /api/branches/:id': async (req, res, id) => { if (!await update('branches', id, await branchRow(await json(req), id))) throw new Bad('Branch not found', 404); return { ok: true }; },
   'DELETE /api/branches/:id': async (req, res, id) => {
     if (await col('students').findOne({ branch_id: Number(id) })) throw new Bad('This branch has students (including past ones), so it cannot be deleted', 409);
     await col('plans').deleteMany({ branch_id: Number(id) }); await remove('branches', id); return { ok: true };
@@ -283,7 +312,7 @@ const admin = {
   },
   'PUT /api/students/:id': async (req, res, id) => {
     const b = await json(req), s = await student(id);
-    const row = { ...await personal(b, false), ...(s.status === 'pending' ? {} : await stay(b)) };
+    const row = { ...await personal(b, false), ...(s.status === 'pending' ? {} : await stay(b, s)) };
     if (text(b.aadhaar, 20)) row.aadhaar = aadhaar(b.aadhaar, true);
     await update('students', id, row); await syncCharges(await student(id), s); return { ok: true };
   },
