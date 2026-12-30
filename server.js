@@ -7,7 +7,10 @@ const crypto = require('node:crypto');
 const { MongoClient } = require('mongodb');
 
 const PORT = Number(process.env.PORT) || 3000;
-const URI = (process.env.MONGODB_URI || '').trim();
+// The password can be kept apart in MONGODB_PASSWORD: it then replaces YOUR_PASSWORD in the
+// address and may hold any character.
+const DB_PASSWORD = (process.env.MONGODB_PASSWORD || '').trim();
+const URI = (process.env.MONGODB_URI || '').trim().replace('YOUR_PASSWORD', () => encodeURIComponent(DB_PASSWORD) || 'YOUR_PASSWORD');
 const DB_NAME = process.env.DB_NAME || 'princeboyhostel';
 const ON_RENDER = !!process.env.RENDER; // Render sets this by itself
 const TRUST_PROXY = ON_RENDER || process.env.TRUST_PROXY === '1';
@@ -23,6 +26,7 @@ let db, connecting;
 const col = (n) => db.collection(n);
 async function connect() {
   if (!URI) throw new Bad('Database is not set up: add MONGODB_URI in the hosting settings', 503);
+  if (URI.includes('YOUR_PASSWORD')) throw new Bad('Database password is missing: add MONGODB_PASSWORD in the hosting settings', 503);
   connecting ??= (async () => {
     const client = new MongoClient(URI, { serverSelectionTimeoutMS: 10000 });
     try {

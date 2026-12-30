@@ -6,6 +6,7 @@ Branches, students, a registration link with Aadhaar upload, fee plans and month
 | Name | Value |
 |---|---|
 | `MONGODB_URI` | Connection string from MongoDB Atlas (required) |
+| `MONGODB_PASSWORD` | Optional. Replaces `YOUR_PASSWORD` in `MONGODB_URI`; type it as it is, special characters included |
 | `DB_NAME` | Database name, default `princeboyhostel` |
 | `TRUST_PROXY` | Set to `1` behind a proxy other than Render |
 
