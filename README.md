@@ -1,0 +1,26 @@
+# Prince Boy Hostel: hostel management website
+
+Branches, students, a registration link with Aadhaar upload, fee plans and monthly fees. Node.js and MongoDB.
+
+## Settings (environment variables)
+| Name | Value |
+|---|---|
+| `MONGODB_URI` | Connection string from MongoDB Atlas (required) |
+| `DB_NAME` | Database name, default `princeboyhostel` |
+| `TRUST_PROXY` | Set to `1` behind a proxy other than Render |
+
+Never write the connection string in the code or in this repository.
+
+## Deploy on Render
+1. New > Web Service, and pick this repository.
+2. Build command `npm install`, start command `npm start`.
+3. Under Environment, add `MONGODB_URI`.
+4. In MongoDB Atlas > Network Access, allow Render's outbound IP addresses (shown under Connect on the service page).
+5. Open the website and create the admin account at once: the first visitor can create it.
+
+## Run on your computer
+Install Node.js 22, copy `.env.example` to `.env`, fill in `MONGODB_URI`, then run `npm install` and `npm start`. Open http://localhost:3000.
+
+## Good to know
+- Aadhaar photos and documents are stored in MongoDB, so they use its storage space.
+- The fee is added automatically every month. A changed fee applies from the current month; months with a payment do not change.

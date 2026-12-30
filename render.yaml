@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: prince-boy-hostel
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: MONGODB_URI
+        sync: false

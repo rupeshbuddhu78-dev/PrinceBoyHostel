@@ -1,0 +1,413 @@
+'use strict';
+// Hostel manager server. All data, uploaded documents included, is kept in MongoDB.
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { MongoClient } = require('mongodb');
+
+const PORT = Number(process.env.PORT) || 3000;
+const URI = (process.env.MONGODB_URI || '').trim();
+const DB_NAME = process.env.DB_NAME || 'princeboyhostel';
+const ON_RENDER = !!process.env.RENDER; // Render sets this by itself
+const TRUST_PROXY = ON_RENDER || process.env.TRUST_PROXY === '1';
+const PUBLIC = path.join(__dirname, 'public');
+const MAX_FILE = 5 * 1024 * 1024;
+const MAX_BODY = 22 * 1024 * 1024;
+const SESSION_DAYS = 14;
+
+/* ---------- database ---------- */
+// Every record has a number as its _id. A fee (charge) holds its own payments, so
+// taking a payment is one atomic update. A charge's _id is made from student and month.
+let db, connecting;
+const col = (n) => db.collection(n);
+async function connect() {
+  if (!URI) throw new Bad('Database is not set up: add MONGODB_URI in the hosting settings', 503);
+  connecting ??= (async () => {
+    const client = new MongoClient(URI, { serverSelectionTimeoutMS: 10000 });
+    try {
+      await client.connect();
+      const d = client.db(DB_NAME);
+      await d.collection('sessions').createIndex({ expires: 1 }, { expireAfterSeconds: 0 });
+      await d.collection('charges').createIndex({ student_id: 1 });
+      await d.collection('documents').createIndex({ student_id: 1 });
+      const first = { hostel: 'My Hostel', due_day: 5, join_token: newToken(9) };
+      for (const [k, value] of Object.entries(first)) await upsertNew(d.collection('settings'), k, { value });
+      db = d; console.log('Connected to MongoDB');
+    } catch (e) { client.close().catch(() => {}); throw e; }
+  })();
+  try { await connecting; } catch (e) {
+    connecting = null; console.error('MongoDB connection failed:', e.message);
+    throw new Bad('Could not connect to the database. Check MONGODB_URI and Network Access in MongoDB Atlas', 503);
+  }
+}
+// Creates a record only if its _id is free. Says whether it was created.
+async function upsertNew(c, _id, row) {
+  try { return (await c.updateOne({ _id }, { $setOnInsert: row }, { upsert: true })).upsertedCount === 1; } catch (e) { if (e.code === 11000) return false; throw e; }
+}
+const nextId = async (name) => (await col('counters').findOneAndUpdate({ _id: name }, { $inc: { n: 1 } }, { upsert: true, returnDocument: 'after' })).n;
+const all = async (name, filter = {}, projection) => (await col(name).find(filter, projection ? { projection } : {}).toArray()).map(({ _id, ...r }) => ({ id: _id, ...r }));
+const one = async (name, id) => { const r = await col(name).findOne({ _id: Number(id) || 0 }); if (!r) return null; const { _id, ...x } = r; return { id: _id, ...x }; };
+async function insert(name, row) { const _id = await nextId(name); await col(name).insertOne({ _id, ...row }); return _id; }
+const update = async (name, id, row) => (await col(name).updateOne({ _id: Number(id) }, { $set: row })).matchedCount;
+const remove = (name, id) => col(name).deleteOne({ _id: Number(id) });
+const setting = async (k) => (await col('settings').findOne({ _id: k }))?.value;
+const setSetting = (k, value) => col('settings').updateOne({ _id: k }, { $set: { value } }, { upsert: true });
+const newToken = (n = 32) => crypto.randomBytes(n).toString('base64url');
+const byName = (a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' });
+
+/* ---------- helpers ---------- */
+class Bad extends Error { constructor(msg, status = 400) { super(msg); this.status = status; } }
+const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+const thisMonth = () => today().slice(0, 7);
+const addMonth = (m, n = 1) => { const [y, mo] = m.split('-').map(Number); const t = y * 12 + mo - 1 + n; return `${Math.floor(t / 12)}-${String(t % 12 + 1).padStart(2, '0')}`; };
+const isMonth = (v) => /^20\d\d-(0[1-9]|1[0-2])$/.test(v);
+const isDate = (v) => /^\d{4}-\d\d-\d\d$/.test(v) && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v;
+const text = (v, max = 120) => String(v ?? '').trim().slice(0, max);
+const need = (v, label, max) => { const t = text(v, max); if (!t) throw new Bad(`${label} is required`); return t; };
+const money = (v, label) => { const n = Number(v === '' || v == null ? 0 : v); if (!Number.isInteger(n) || n < 0 || n > 1e7) throw new Bad(`${label} is not valid (use whole rupees)`); return n; };
+const phone = (v, label, required) => {
+  let d = String(v ?? '').replace(/\D/g, '');
+  if (d.length === 12 && d.startsWith('91')) d = d.slice(2);
+  if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+  if (!d && !required) return '';
+  if (!/^[6-9]\d{9}$/.test(d)) throw new Bad(`${label} must be a valid 10-digit mobile number`);
+  return d;
+};
+const dateOr = (v, label) => { const t = text(v, 10); if (t && !isDate(t)) throw new Bad(`${label} is not valid`); return t; };
+// Verhoeff check digit, as used by Aadhaar: catches typing mistakes.
+const D5 = (a, b) => a < 5 ? (b < 5 ? (a + b) % 5 : (a + b - 5) % 5 + 5) : (b < 5 ? (a - 5 - b + 5) % 5 + 5 : (a - b + 5) % 5);
+const P = [[0,1,2,3,4,5,6,7,8,9],[1,5,7,6,2,8,3,0,9,4]];
+for (let i = 2; i < 8; i++) P.push(P[1].map((_, j) => P[i - 1][P[1][j]]));
+const aadhaarOk = (s) => /^[2-9]\d{11}$/.test(s) && [...s].reverse().reduce((c, n, i) => D5(c, P[i % 8][n]), 0) === 0;
+const aadhaar = (v, required) => {
+  const d = String(v ?? '').replace(/\D/g, '');
+  if (!d && !required) return '';
+  if (!aadhaarOk(d)) throw new Bad('Aadhaar number is not valid. Please check all 12 digits');
+  return d;
+};
+const branchId = async (v) => { const b = await one('branches', v); if (!b) throw new Bad('Select a branch'); return b.id; };
+const planId = async (v) => (v ? (await one('plans', v))?.id ?? null : null);
+const student = async (id) => { const s = await one('students', id); if (!s) throw new Bad('Student not found', 404); return s; };
+
+/* ---------- monthly fees ---------- */
+const chargeId = (sid, month) => sid * 1000000 + (month === 'deposit' ? 0 : Number(month.replace('-', '')));
+const addCharge = (sid, month, amount) => upsertNew(col('charges'), chargeId(sid, month), { student_id: sid, month, amount, paid: 0, payments: [] });
+// One charge per active student per month, from fee_start to the current month.
+async function ensureCharges() {
+  const now = thisMonth();
+  const list = await all('students', { status: 'active', fee_start: { $lte: now }, billed_to: { $lt: now } });
+  await Promise.all(list.map((s) => fillMonths(s, now)));
+}
+async function fillMonths(s, now) {
+  for (let m = s.billed_to >= s.fee_start ? addMonth(s.billed_to) : s.fee_start; m <= now; m = addMonth(m)) await addCharge(s.id, m, s.monthly_fee);
+  await col('students').updateOne({ _id: s.id, status: 'active' }, { $set: { billed_to: now } });
+}
+// Brings a student's charges in line after an edit. Months with a payment never change.
+async function syncCharges(s, old) {
+  if (s.status !== 'active') return;
+  const c = col('charges'), now = thisMonth();
+  await c.deleteMany({ student_id: s.id, month: { $ne: 'deposit', $lt: s.fee_start }, paid: 0 });
+  if (s.monthly_fee !== old?.monthly_fee) await c.updateMany({ student_id: s.id, month: { $ne: 'deposit', $gte: now }, paid: 0 }, { $set: { amount: s.monthly_fee } });
+  await fillMonths({ ...s, billed_to: '' }, now);
+  if (s.deposit > 0) await addCharge(s.id, 'deposit', s.deposit);
+  if (s.deposit !== old?.deposit) await c.updateOne({ _id: chargeId(s.id, 'deposit'), paid: 0 }, { $set: { amount: s.deposit } });
+}
+
+/* ---------- students and documents ---------- */
+const KINDS = { photo: 'Photo', aadhaar_front: 'Aadhaar (front)', aadhaar_back: 'Aadhaar (back)', other: 'Other document' };
+function sniff(b) {
+  if (b.length < 12) return null;
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
+  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  if (b.toString('latin1', 0, 5) === '%PDF-') return 'application/pdf';
+  return null;
+}
+async function readDocs(form) {
+  const docs = [];
+  for (const kind of Object.keys(KINDS)) {
+    const f = form.get(kind);
+    if (!f || typeof f === 'string' || !f.size) continue;
+    if (f.size > MAX_FILE) throw new Bad(`${KINDS[kind]}: file must be smaller than 5 MB`);
+    const buf = Buffer.from(await f.arrayBuffer());
+    const type = sniff(buf);
+    if (!type) throw new Bad(`${KINDS[kind]}: only JPG, PNG, WEBP or PDF files are allowed`);
+    docs.push({ kind, mime: type, data: buf });
+  }
+  return docs;
+}
+const addDocs = async (id, docs) => { for (const d of docs) await insert('documents', { student_id: id, ...d }); };
+async function dropStudent(id) {
+  await col('documents').deleteMany({ student_id: id }); await col('charges').deleteMany({ student_id: id }); await remove('students', id);
+}
+// Saves a student with documents and fees. If any part fails, nothing is left behind.
+async function createStudent(row, docs) {
+  const id = await insert('students', { ...BLANK, ...row });
+  try { await addDocs(id, docs); await syncCharges(await student(id)); return id; } catch (e) { await dropStudent(id).catch(() => {}); throw e; }
+}
+const BLANK = { aadhaar: '', room: '', plan_id: null, monthly_fee: 0, deposit: 0, join_date: '', fee_start: '', leave_date: '', billed_to: '' };
+
+async function personal(b, strict) {
+  return {
+    branch_id: await branchId(b.branch_id), name: need(b.name, 'Name', 80), whatsapp: phone(b.whatsapp, 'WhatsApp number', true),
+    email: text(b.email, 120), dob: dateOr(b.dob, 'Date of birth'), gender: text(b.gender, 20),
+    guardian: strict ? need(b.guardian, 'Guardian name', 80) : text(b.guardian, 80), guardian_phone: phone(b.guardian_phone, 'Guardian number', strict),
+    address: strict ? need(b.address, 'Address', 300) : text(b.address, 300), institute: text(b.institute, 120),
+  };
+}
+async function stay(b) {
+  const join_date = dateOr(b.join_date, 'Joining date') || today();
+  const fee_start = text(b.fee_start, 7) || thisMonth();
+  if (!isMonth(fee_start) || fee_start < addMonth(thisMonth(), -36) || fee_start > addMonth(thisMonth(), 12)) throw new Bad('The fee start month is not valid');
+  return { room: text(b.room, 20), plan_id: await planId(b.plan_id), monthly_fee: money(b.monthly_fee, 'Monthly fee'), deposit: money(b.deposit, 'Security deposit'), join_date, fee_start };
+}
+/* ---------- auth ---------- */
+const hashPw = (pw, salt) => new Promise((ok, no) => crypto.scrypt(pw, salt, 64, (e, k) => (e ? no(e) : ok(k.toString('hex')))));
+const sha = (t) => crypto.createHash('sha256').update(t).digest('hex');
+const checkPw = async (pw) => { const a = await one('admin', 1); return !!a && crypto.timingSafeEqual(Buffer.from(await hashPw(String(pw ?? ''), a.salt), 'hex'), Buffer.from(a.hash, 'hex')); };
+const cookie = (req) => /(?:^|;\s*)sid=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
+const authed = async (req) => { const t = cookie(req); return !!t && !!await col('sessions').findOne({ _id: sha(t), expires: { $gt: new Date() } }); };
+async function startSession(req, res) {
+  const t = newToken();
+  await col('sessions').insertOne({ _id: sha(t), expires: new Date(Date.now() + SESSION_DAYS * 864e5) });
+  const secure = TRUST_PROXY && req.headers['x-forwarded-proto']?.startsWith('https') ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `sid=${t}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_DAYS * 86400}${secure}`);
+}
+const goodPw = (p) => { if (typeof p !== 'string' || p.length < 8 || p.length > 200) throw new Bad('Password must have at least 8 characters'); return p; };
+const hits = new Map();
+setInterval(() => { const n = Date.now(); for (const [k, v] of hits) if (v.until < n) hits.delete(k); }, 6e5).unref();
+function limit(req, name, max, minutes) {
+  const ip = (ON_RENDER && req.headers['cf-connecting-ip']) || (TRUST_PROXY && String(req.headers['x-forwarded-for'] || '').split(',').pop().trim()) || req.socket.remoteAddress;
+  const k = name + ip, n = Date.now();
+  let h = hits.get(k);
+  if (!h || h.until < n) hits.set(k, h = { c: 0, until: n + minutes * 6e4 });
+  if (++h.c > max) throw new Bad('Too many attempts. Please try again later', 429);
+  return () => hits.delete(k);
+}
+
+/* ---------- request bodies ---------- */
+async function raw(req) {
+  if (Number(req.headers['content-length']) > MAX_BODY) throw new Bad('The files are too large', 413);
+  const parts = []; let n = 0;
+  for await (const c of req) { n += c.length; if (n > MAX_BODY) throw new Bad('The files are too large', 413); parts.push(c); }
+  return Buffer.concat(parts);
+}
+async function json(req) {
+  if (!/^application\/json/.test(req.headers['content-type'] || '')) throw new Bad('Invalid request', 415);
+  try { const v = JSON.parse((await raw(req)).toString() || '{}'); if (v && typeof v === 'object') return v; } catch (e) { if (e instanceof Bad) throw e; }
+  throw new Bad('Invalid request');
+}
+async function form(req) {
+  const type = req.headers['content-type'] || '';
+  if (!type.startsWith('multipart/form-data')) throw new Bad('Invalid request', 415);
+  const buf = await raw(req);
+  try { return await new Response(buf, { headers: { 'content-type': type } }).formData(); } catch { throw new Bad('The form could not be read. Please send it again'); }
+}
+const fields = (f) => Object.fromEntries([...f].filter(([, v]) => typeof v === 'string'));
+
+/* ---------- API: public ---------- */
+const open = {
+  'GET /api/me': async (req) => ({ setup: !await one('admin', 1), in: await authed(req), hostel: await setting('hostel') }),
+  'POST /api/setup': async (req, res) => {
+    const b = await json(req);
+    const username = need(b.username, 'Username', 40), pw = goodPw(b.password), hostel = need(b.hostel, 'Hostel name', 80);
+    const salt = newToken(16), hash = await hashPw(pw, salt);
+    if (!await upsertNew(col('admin'), 1, { username, salt, hash })) throw new Bad('An admin account already exists', 409);
+    await setSetting('hostel', hostel); await startSession(req, res); return { ok: true };
+  },
+  'POST /api/login': async (req, res) => {
+    const clear = limit(req, 'login', 10, 15), b = await json(req);
+    const ok = await checkPw(b.password);
+    if (!ok || (await one('admin', 1)).username !== text(b.username, 40)) throw new Bad('Wrong username or password', 401);
+    clear(); await startSession(req, res); return { ok: true };
+  },
+  'POST /api/logout': async (req, res) => { const t = cookie(req); if (t) await col('sessions').deleteOne({ _id: sha(t) }); res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; },
+  'GET /api/join/:token': async (req, res, token) => { await joinOk(token); return { hostel: await setting('hostel'), branches: (await all('branches', {}, { name: 1, address: 1 })).sort(byName) }; },
+  'POST /api/join/:token': async (req, res, token) => {
+    await joinOk(token); limit(req, 'join', 40, 60);
+    const f = await form(req), b = fields(f);
+    if (b.consent !== 'yes') throw new Bad('Please tick the consent box');
+    const row = { ...await personal(b, true), aadhaar: aadhaar(b.aadhaar, true), status: 'pending', source: 'link', created: new Date().toISOString() };
+    const docs = await readDocs(f);
+    if (!docs.some((d) => d.kind === 'aadhaar_front')) throw new Bad('A photo of the Aadhaar card (front) is required');
+    await createStudent(row, docs);
+    return { ok: true };
+  },
+};
+const joinOk = async (t) => { if (t !== await setting('join_token')) throw new Bad('This link is no longer active. Please ask the hostel for a new one.', 404); };
+
+/* ---------- API: admin only ---------- */
+const CHANGED = 'This fee was just changed. Please try again';
+const branchRow = (b) => ({ name: need(b.name, 'Branch name', 80), address: text(b.address, 300), phone: phone(b.phone, 'Branch phone', false), beds: money(b.beds, 'Number of beds') });
+const planRow = async (b) => {
+  const r = { branch_id: b.branch_id ? await branchId(b.branch_id) : null, name: need(b.name, 'Plan name', 80), rent: money(b.rent, 'Room rent'), mess: money(b.mess, 'Mess'), other: money(b.other, 'Other charges'), deposit: money(b.deposit, 'Deposit') };
+  if (!(r.rent + r.mess + r.other)) throw new Bad('The monthly fee cannot be 0');
+  return r;
+};
+const admin = {
+  'GET /api/all': async () => {
+    await ensureCharges();
+    const [set, branches, plans, students, documents, charges] = await Promise.all([all('settings'), all('branches'), all('plans'), all('students'), all('documents', {}, { data: 0 }), all('charges')]);
+    const get = (k) => set.find((x) => x.id === k)?.value;
+    return {
+      today: today(),
+      settings: { hostel: get('hostel'), due_day: get('due_day'), join_token: get('join_token') },
+      branches: branches.sort(byName),
+      plans: plans.map((p) => ({ ...p, amount: p.rent + p.mess + p.other })).sort(byName),
+      students: students.map((s) => ({ ...s, aadhaar: s.aadhaar && s.aadhaar.slice(-4) })).sort(byName),
+      documents: documents.sort((a, b) => a.id - b.id),
+      charges: charges.map(({ payments, ...c }) => c).sort((a, b) => a.month.localeCompare(b.month)),
+      payments: charges.flatMap((c) => c.payments.map((p) => ({ ...p, charge_id: c.id }))).sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id),
+    };
+  },
+  'POST /api/branches': async (req) => ({ id: await insert('branches', branchRow(await json(req))) }),
+  'PUT /api/branches/:id': async (req, res, id) => { if (!await update('branches', id, branchRow(await json(req)))) throw new Bad('Branch not found', 404); return { ok: true }; },
+  'DELETE /api/branches/:id': async (req, res, id) => {
+    if (await col('students').findOne({ branch_id: Number(id) })) throw new Bad('This branch has students (including past ones), so it cannot be deleted', 409);
+    await col('plans').deleteMany({ branch_id: Number(id) }); await remove('branches', id); return { ok: true };
+  },
+  'POST /api/plans': async (req) => ({ id: await insert('plans', await planRow(await json(req))) }),
+  'PUT /api/plans/:id': async (req, res, id) => { if (!await update('plans', id, await planRow(await json(req)))) throw new Bad('Plan not found', 404); return { ok: true }; },
+  'DELETE /api/plans/:id': async (req, res, id) => { await remove('plans', id); await col('students').updateMany({ plan_id: Number(id) }, { $set: { plan_id: null } }); return { ok: true }; },
+
+  'POST /api/students': async (req) => {
+    const f = await form(req), b = fields(f);
+    const row = { ...await personal(b, false), ...await stay(b), aadhaar: aadhaar(b.aadhaar, false), status: 'active', source: 'admin', created: new Date().toISOString() };
+    const docs = await readDocs(f);
+    return { id: await createStudent(row, docs) };
+  },
+  'PUT /api/students/:id': async (req, res, id) => {
+    const b = await json(req), s = await student(id);
+    const row = { ...await personal(b, false), ...(s.status === 'pending' ? {} : await stay(b)) };
+    if (text(b.aadhaar, 20)) row.aadhaar = aadhaar(b.aadhaar, true);
+    await update('students', id, row); await syncCharges(await student(id), s); return { ok: true };
+  },
+  // Accept a new form, or bring back a student who had left.
+  'POST /api/students/:id/activate': async (req, res, id) => {
+    const b = await json(req); if ((await student(id)).status === 'active') throw new Bad('This student is already active', 409);
+    const row = { ...await stay(b), branch_id: await branchId(b.branch_id), status: 'active', leave_date: '' };
+    await update('students', id, row); await syncCharges(await student(id)); return { ok: true };
+  },
+  'POST /api/students/:id/leave': async (req, res, id) => {
+    const d = dateOr((await json(req)).leave_date, 'Leaving date') || today();
+    if ((await student(id)).status !== 'active') throw new Bad('This student is not active', 409);
+    await update('students', id, { status: 'left', leave_date: d });
+    await col('charges').deleteMany({ student_id: Number(id), month: { $ne: 'deposit', $gt: d.slice(0, 7) }, paid: 0 });
+    return { ok: true };
+  },
+  'DELETE /api/students/:id': async (req, res, id) => { await dropStudent((await student(id)).id); return { ok: true }; },
+  'GET /api/students/:id/aadhaar': async (req, res, id) => ({ aadhaar: (await student(id)).aadhaar }),
+  'POST /api/students/:id/documents': async (req, res, id) => {
+    await student(id); const docs = await readDocs(await form(req)); if (!docs.length) throw new Bad('Choose a file');
+    await addDocs(Number(id), docs); return { ok: true };
+  },
+  'DELETE /api/documents/:id': async (req, res, id) => { await remove('documents', id); return { ok: true }; },
+  // Adds the next month in advance, so a fee can be taken early.
+  'POST /api/students/:id/advance': async (req, res, id) => {
+    const s = await student(id); if (s.status !== 'active') throw new Bad('This student is not active', 409);
+    const last = (await all('charges', { student_id: s.id, month: { $ne: 'deposit' } }, { month: 1 })).map((c) => c.month).sort().pop();
+    const m = last ? addMonth(last) : s.fee_start;
+    if (m > addMonth(thisMonth(), 12)) throw new Bad('You can add at most 12 months in advance');
+    await addCharge(s.id, m, s.monthly_fee); return { ok: true };
+  },
+  'PUT /api/charges/:id': async (req, res, id) => {
+    const amount = money((await json(req)).amount, 'Fee');
+    const c = await one('charges', id);
+    if (!c) throw new Bad('Fee not found', 404); if (amount < c.paid) throw new Bad(`₹${c.paid} is already paid, so the fee cannot be lower than that`);
+    if (!(await col('charges').updateOne({ _id: c.id, paid: c.paid }, { $set: { amount } })).matchedCount) throw new Bad(CHANGED, 409); return { ok: true };
+  },
+  'POST /api/payments': async (req) => {
+    const b = await json(req), amount = money(b.amount, 'Amount'), date = dateOr(b.date, 'Date') || today();
+    if (!amount) throw new Bad('Enter an amount');
+    if (!['Cash', 'UPI', 'Bank', 'Card'].includes(b.mode)) throw new Bad('Select a payment method');
+    const c = await one('charges', b.charge_id); if (!c) throw new Bad('Fee not found', 404);
+    if (amount > c.amount - c.paid) throw new Bad(`Only ₹${c.amount - c.paid} is due here`);
+    const id = await nextId('payments');
+    // Goes through only if nobody changed this fee in the meantime, so it can never be overpaid.
+    const r = await col('charges').updateOne({ _id: c.id, paid: c.paid, amount: c.amount }, { $push: { payments: { id, amount, mode: b.mode, date, note: text(b.note, 120) } }, $inc: { paid: amount } });
+    if (!r.matchedCount) throw new Bad(CHANGED, 409);
+    return { id };
+  },
+  'DELETE /api/payments/:id': async (req, res, id) => {
+    const c = await col('charges').findOne({ 'payments.id': Number(id) }), p = c?.payments.find((x) => x.id === Number(id));
+    if (p) await col('charges').updateOne({ _id: c._id, 'payments.id': p.id }, { $pull: { payments: { id: p.id } }, $inc: { paid: -p.amount } });
+    return { ok: true };
+  },
+
+  'PUT /api/settings': async (req) => {
+    const b = await json(req), hostel = need(b.hostel, 'Hostel name', 80), day = Number(b.due_day);
+    if (!Number.isInteger(day) || day < 1 || day > 28) throw new Bad('The due day must be between 1 and 28');
+    await setSetting('hostel', hostel); await setSetting('due_day', day); return { ok: true };
+  },
+  'POST /api/new-link': async () => { await setSetting('join_token', newToken(9)); return { ok: true }; },
+  'POST /api/password': async (req, res) => {
+    limit(req, 'pw', 10, 15); const b = await json(req); goodPw(b.password);
+    if (!await checkPw(b.old)) throw new Bad('The old password is wrong');
+    const salt = newToken(16); await update('admin', 1, { salt, hash: await hashPw(b.password, salt) });
+    await col('sessions').deleteMany({}); await startSession(req, res); return { ok: true };
+  },
+};
+
+/* ---------- pages ---------- */
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const label = (m) => (m === 'deposit' ? 'Security deposit' : `${MONTHS[m.slice(5) - 1]} ${m.slice(0, 4)} fee`);
+async function receipt(id) {
+  const c = await col('charges').findOne({ 'payments.id': Number(id) }), pay = c?.payments.find((x) => x.id === Number(id));
+  if (!pay) throw new Bad('Receipt not found', 404);
+  const s = await student(c.student_id), b = await one('branches', s.branch_id);
+  const p = { ...pay, month: c.month, total: c.amount, paid: c.paid, name: s.name, room: s.room, branch: b?.name || '', baddr: b?.address };
+  const r = (k, v) => `<tr><th>${k}</th><td>${esc(v)}</td></tr>`, rs = (n) => '₹' + n.toLocaleString('en-IN');
+  return `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Receipt ${p.id}</title><link rel="stylesheet" href="/style.css"><body class="receipt"><main><h1>${esc(await setting('hostel'))}</h1><p>${esc(p.branch)}${p.baddr ? ', ' + esc(p.baddr) : ''}</p><h2>Fee receipt no. ${p.id}</h2><table>${r('Name', p.name)}${p.room ? r('Room', p.room) : ''}${r('For', label(p.month))}${r('Date', p.date.split('-').reverse().join('-'))}${r('Method', p.mode + (p.note ? ` (${p.note})` : ''))}${r('Total fee', rs(p.total))}<tr class="big"><th>Paid</th><td>${rs(p.amount)}</td></tr>${r('Balance due', rs(p.total - p.paid))}</table><button class="btn main" id="print">Print</button></main><script src="/print.js"></script></body></html>`;
+}
+const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
+const PAGES = new Set(fs.readdirSync(PUBLIC));
+
+function match(table, method, url) {
+  for (const key of Object.keys(table)) {
+    const [m, p] = key.split(' '); if (m !== method) continue;
+    const a = p.split('/'), b = url.split('/'); if (a.length !== b.length) continue;
+    if (a.every((x, i) => x[0] === ':' || x === b[i])) return [table[key], a.reduce((v, x, i) => (x[0] === ':' ? b[i] : v), undefined)];
+  }
+}
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://x').pathname;
+  res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'same-origin'); res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'self'; form-action 'self'; base-uri 'none'");
+  const send = (type, body) => { res.setHeader('Content-Type', type); res.end(body); };
+  if (url.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method !== 'GET' && req.headers.origin) { // block requests sent by other websites
+      let host; try { host = new URL(req.headers.origin).host; } catch { /* bad origin */ }
+      if (host !== req.headers.host) throw new Bad('This request came from another website', 403);
+    }
+    await connect();
+    let hit = match(open, req.method, url);
+    if (!hit) { if (!await authed(req)) throw new Bad('Please log in first', 401); hit = match(admin, req.method, url); }
+    if (!hit) throw new Bad('Not found', 404);
+    return send('application/json; charset=utf-8', JSON.stringify(await hit[0](req, res, hit[1])));
+  }
+  if (url === '/healthz') return send('text/plain', 'ok');
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw new Bad('Not found', 404);
+  const priv = /^\/(documents|receipt)\/(\d+)$/.exec(url);
+  if (priv) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    await connect(); if (!await authed(req)) throw new Bad('Please log in first', 401);
+    if (priv[1] === 'receipt') return send(TYPES['.html'], await receipt(priv[2]));
+    const d = await one('documents', priv[2]); if (!d) throw new Bad('Document not found', 404);
+    return send(d.mime, Buffer.isBuffer(d.data) ? d.data : Buffer.from(d.data.buffer).subarray(0, d.data.position));
+  }
+  const name = url === '/' ? 'index.html' : /^\/join\/[\w-]+$/.test(url) ? 'join.html' : url.slice(1);
+  if (!PAGES.has(name)) throw new Bad('Page not found', 404);
+  res.setHeader('Cache-Control', 'no-cache');
+  send(TYPES[path.extname(name)] || 'application/octet-stream', fs.readFileSync(path.join(PUBLIC, name)));
+}
+const server = http.createServer((req, res) => handle(req, res).catch((e) => {
+  if (!(e instanceof Bad)) console.error(e);
+  if (res.headersSent) return res.destroy();
+  const isApi = req.url.startsWith('/api/'), msg = e instanceof Bad ? e.message : 'Something went wrong on the server. Please try again';
+  res.writeHead(e.status || 500, { 'Content-Type': (isApi ? 'application/json' : 'text/plain') + '; charset=utf-8', Connection: 'close' });
+  res.end(isApi ? JSON.stringify({ error: msg }) : msg);
+}));
+server.listen(PORT, () => { console.log(`Hostel manager is running on port ${PORT}`); connect().catch((e) => console.error(e.message)); });

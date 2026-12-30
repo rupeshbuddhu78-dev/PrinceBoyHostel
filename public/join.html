@@ -1,0 +1,27 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Hostel registration</title><link rel="icon" href="/icon.svg"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Khand:wght@600&family=Mukta:wght@400;500;600;700&display=swap"><link rel="stylesheet" href="/style.css"></head>
+<body class="join"><header><div class="row"><div class="grow"><h1 id="hostel">Hostel</h1><p>Student registration</p></div></div></header>
+<main><div id="done" class="empty" hidden><h2>Your form has been submitted</h2><p>The hostel has received your details. They will contact you on WhatsApp.</p></div>
+<p id="closed" class="err" hidden></p>
+<form id="f" hidden novalidate>
+<fieldset><legend>Hostel branch</legend><label><span>Select branch *</span><select name="branch_id" id="branch" required></select></label></fieldset>
+<fieldset><legend>Your details</legend><div class="grid">
+<label class="wide"><span>Full name (as on Aadhaar) *</span><input name="name" autocomplete="name" maxlength="80" required></label>
+<label><span>WhatsApp number *</span><input name="whatsapp" type="tel" inputmode="numeric" autocomplete="tel" maxlength="16" required></label>
+<label><span>Email</span><input name="email" type="email" autocomplete="email" maxlength="120"></label>
+<label><span>Date of birth</span><input name="dob" type="date"></label>
+<label><span>Gender</span><select name="gender"><option value="">Select</option><option value="Male">Male</option><option value="Female">Female</option><option value="Other">Other</option></select></label>
+<label class="wide"><span>College / coaching / workplace</span><input name="institute" maxlength="120"></label>
+<label class="wide"><span>Permanent address *</span><textarea name="address" rows="2" maxlength="300" required></textarea></label></div></fieldset>
+<fieldset><legend>Parent or guardian</legend><div class="grid">
+<label><span>Name *</span><input name="guardian" maxlength="80" required></label>
+<label><span>Mobile number *</span><input name="guardian_phone" type="tel" inputmode="numeric" maxlength="16" required></label></div></fieldset>
+<fieldset><legend>Aadhaar and documents</legend><div class="grid">
+<label class="wide"><span>Aadhaar number (12 digits) *</span><input name="aadhaar" inputmode="numeric" maxlength="14" autocomplete="off" required></label>
+<label class="pick"><span>Aadhaar front *</span><input type="file" name="aadhaar_front" accept="image/*,application/pdf" required></label>
+<label class="pick"><span>Aadhaar back</span><input type="file" name="aadhaar_back" accept="image/*,application/pdf"></label>
+<label class="pick"><span>Your photo</span><input type="file" name="photo" accept="image/*"></label>
+<label class="pick"><span>Other document (college ID etc.)</span><input type="file" name="other" accept="image/*,application/pdf"></label></div></fieldset>
+<label class="check"><input type="checkbox" name="consent" value="yes" required><span>I agree that the hostel may keep my details and Aadhaar documents for my stay.</span></label>
+<p class="err" id="err" role="alert" hidden></p>
+<button class="btn main" id="send">Submit form</button></form></main>
+<script src="/files.js"></script><script src="/join.js"></script></body></html>
