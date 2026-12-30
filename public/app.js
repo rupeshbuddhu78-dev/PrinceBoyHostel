@@ -98,7 +98,7 @@ const V = {
     return `<div class="head"><h1>Link and settings</h1></div>${linkBox()}<p style="margin-top:12px"><button class="btn s" data-a="new-link">Turn off this link and create a new one</button></p>
     <section class="two"><form data-s="settings" class="card"><h2>Hostel</h2><label>Hostel name<input name="hostel" required maxlength="80" value="${esc(D.settings.hostel)}"></label><label>Monthly fee due day (1 to 28)<input name="due_day" type="number" min="1" max="28" required value="${D.settings.due_day}"></label><p class="err" hidden></p><button class="btn main">Save</button></form>
     <form data-s="password" class="card"><h2>Change password</h2><label>Old password<input name="old" type="password" autocomplete="current-password" required></label><label>New password (at least 8 characters)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label><label>New password again<input name="again" type="password" autocomplete="new-password" required></label><p class="soft small">Only the new password works after this. Other devices are logged out.</p><p class="err" hidden></p><button class="btn main">Change password</button></form></section>
-    <section><h2>Documents to upload</h2><p class="soft">Students see these in the registration form, and you see them when you add a student. Files are saved in ${D.settings.storage}.</p>
+    <section><h2>Documents to upload</h2><p class="soft">Students see these in the registration form, and you see them when you add a student. Files are saved in ${D.settings.storage}.</p>${D.settings.storage === 'Cloudinary' ? '<p style="margin-top:8px"><button class="btn s" data-a="storage">Check storage</button> <span id="storage" role="status"></span></p>' : ''}
     <table class="stack"><tbody>${D.doc_types.map((t) => `<tr><td><b>${esc(t.name)}</b></td><td>${t.own ? `<button class="btn red s" data-a="del-doctype" data-id="${t.id.slice(1)}">Delete</button>` : `<span class="soft small">Built in${t.id === 'aadhaar_front' ? ', required' : ''}</span>`}</td></tr>`).join('')}</tbody></table>
     <form data-s="doc-types" class="adddoc" novalidate><label>Document name<input name="name" required maxlength="60" placeholder="For example: College ID, Police verification"></label><button class="btn main">Add</button><p class="err" role="alert" hidden></p></form></section>`;
   },
@@ -218,6 +218,10 @@ const A = {
   'del-student': (id) => sure('Delete permanently?', `All details, Aadhaar documents and fee records of ${esc(byId(D.students, id).name)} will be deleted. This cannot be undone.`, 'Delete', 'DELETE', '/api/students/' + id, 'Deleted', () => { location.hash = 'students'; }),
   async aadhaar(id, b) { const r = await api('GET', `/api/students/${id}/aadhaar`); $('#aadhaar').textContent = r.aadhaar.replace(/(.{4})(?=.)/g, '$1 '); b.remove(); },
   doc: (id) => ask('Add document', `${docPicks()}`, 'Upload', async (f) => { await api('POST', `/api/students/${id}/documents`, await formWithFiles(f)); toast('Document added'); }),
+  async storage(id, b) {
+    const s = $('#storage'); b.disabled = true; s.textContent = 'Checking…';
+    try { await api('POST', '/api/storage-test'); s.textContent = 'Working: a test photo and PDF were uploaded, opened and deleted.'; } catch (e) { s.textContent = e.message; } finally { b.disabled = false; }
+  },
   async 'add-doc'() {
     const i = $('#docname'), name = i.value.trim(); if (!name) return i.focus();
     const t = await api('POST', '/api/doc-types', { name }); D.doc_types.push(t); i.value = '';

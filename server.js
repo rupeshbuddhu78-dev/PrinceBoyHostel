@@ -383,6 +383,20 @@ const admin = {
     if (await col('plans').findOne({ room_type: key })) throw new Bad('A fee plan uses this room type. Change or delete that plan first', 409);
     await col('students').updateMany({ room_type: key }, { $set: { room_type: '' } }); await remove('room_types', id); return { ok: true };
   },
+  // Uploads a tiny photo and PDF to Cloudinary, reads them back and deletes them.
+  'POST /api/storage-test': async (req) => {
+    limit(req, 'storage', 10, 15);
+    if (!CLOUD_ON) throw new Bad('Cloudinary is not set up yet. Documents are saved in MongoDB');
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+    const body = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 72 72]>>endobj\n';
+    const at = [1, 2, 3].map((n) => String(body.indexOf(`${n} 0 obj`)).padStart(10, '0') + ' 00000 n \n').join('');
+    const pdf = Buffer.from(`${body}xref\n0 4\n0000000000 65535 f \n${at}trailer<</Size 4/Root 1 0 R>>\nstartxref\n${body.length}\n%%EOF`);
+    for (const d of [{ mime: 'image/png', data: png }, { mime: 'application/pdf', data: pdf }]) {
+      const kept = await cloudPut(d);
+      try { if (sniff(await cloudGet({ mime: d.mime, ...kept })) !== d.mime) throw new Bad(`The test ${EXT[d.mime]} did not come back correctly`, 502); } finally { await cloudDrop(kept); }
+    }
+    return { ok: true };
+  },
   'POST /api/doc-types': async (req) => {
     const name = need((await json(req)).name, 'Document name', 60), types = await docTypes();
     if (types.some((t) => t.name.toLowerCase() === name.toLowerCase())) throw new Bad(`${name} is already in the list`);
