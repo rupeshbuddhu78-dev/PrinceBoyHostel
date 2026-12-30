@@ -12,6 +12,10 @@ api('GET', url).then((d) => {
   branches = d.branches;
   $('hostel').textContent = d.hostel; document.title = d.hostel;
   if (!d.branches.length) throw new Error('No branches have been added yet. Please contact the hostel.');
+  for (const t of d.docs) { // documents the hostel has added itself
+    const l = document.createElement('label'), n = document.createElement('span'), i = document.createElement('input');
+    l.className = 'pick'; n.textContent = t.name; i.type = 'file'; i.name = t.id; i.accept = 'image/*,application/pdf'; l.append(n, i); $('docs').append(l);
+  }
   $('branch').append(new Option('Select branch', ''), ...d.branches.map((b) => new Option(b.name + (b.address ? ', ' + b.address : ''), b.id)));
   if (d.branches.length === 1) $('branch').value = d.branches[0].id;
   rooms();

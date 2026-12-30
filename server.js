@@ -1,5 +1,6 @@
 'use strict';
-// Hostel manager server. All data, uploaded documents included, is kept in MongoDB.
+// Hostel manager server. Data is kept in MongoDB and uploaded documents in Cloudinary
+// (in MongoDB too, as long as Cloudinary is not set up).
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -16,7 +17,10 @@ const ON_RENDER = !!process.env.RENDER; // Render sets this by itself
 const TRUST_PROXY = ON_RENDER || process.env.TRUST_PROXY === '1';
 const PUBLIC = path.join(__dirname, 'public');
 const MAX_FILE = 5 * 1024 * 1024;
-const MAX_BODY = 22 * 1024 * 1024;
+const MAX_BODY = 45 * 1024 * 1024;
+const env = (k) => (process.env[k] || '').trim();
+const CLOUD = { name: env('CLOUDINARY_CLOUD_NAME'), key: env('CLOUDINARY_API_KEY'), secret: env('CLOUDINARY_API_SECRET') };
+const CLOUD_ON = !!(CLOUD.name || CLOUD.key || CLOUD.secret);
 const SESSION_DAYS = 14;
 
 /* ---------- database ---------- */
@@ -144,7 +148,42 @@ async function syncCharges(s, old) {
 }
 
 /* ---------- students and documents ---------- */
-const KINDS = { photo: 'Photo', aadhaar_front: 'Aadhaar (front)', aadhaar_back: 'Aadhaar (back)', other: 'Other document' };
+// Documents the forms ask for. The admin can add more (id "d" and a number).
+const BASIC_DOCS = [{ id: 'photo', name: 'Photo' }, { id: 'aadhaar_front', name: 'Aadhaar (front)' }, { id: 'aadhaar_back', name: 'Aadhaar (back)' }, { id: 'other', name: 'Other document' }];
+const MAX_DOC_TYPES = 10;
+const docTypes = async () => [...BASIC_DOCS, ...(await all('doc_types')).sort((a, b) => a.id - b.id).map((t) => ({ id: 'd' + t.id, name: t.name, own: true }))];
+
+// Files go to Cloudinary as "authenticated": their address works only with a signature, which is
+// kept in MongoDB and never sent to a browser. Pages load files from /documents/:id after login.
+const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'application/pdf': 'pdf' };
+async function cloud(action, params) {
+  if (!CLOUD.name || !CLOUD.key || !CLOUD.secret) throw new Bad('Cloudinary is not fully set up: add all three CLOUDINARY settings in the hosting settings', 503);
+  const body = new FormData(); for (const [k, v] of Object.entries(params)) body.append(k, v);
+  let r, d = {};
+  try {
+    r = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(CLOUD.name)}/image/${action}`, { method: 'POST', body, headers: { Authorization: 'Basic ' + Buffer.from(`${CLOUD.key}:${CLOUD.secret}`).toString('base64') }, signal: AbortSignal.timeout(45000) });
+    d = await r.json();
+  } catch (e) { d = { error: { message: e.message } }; }
+  if (!r?.ok || d.error) {
+    console.error(`Cloudinary ${action} failed:`, r?.status, d.error?.message);
+    throw new Bad(r?.status === 401 ? 'Cloudinary refused the login. Check the CLOUDINARY settings in the hosting settings' : 'The document storage (Cloudinary) did not respond. Please try again', 502);
+  }
+  return d;
+}
+async function cloudPut(d) {
+  const r = await cloud('upload', { file: new Blob([d.data], { type: d.mime }), type: 'authenticated', public_id: `${DB_NAME}/${newToken(16)}` });
+  return { url: r.secure_url, public_id: r.public_id };
+}
+const cloudDrop = (d) => (d.public_id ? cloud('destroy', { public_id: d.public_id, type: 'authenticated', invalidate: 'true' }) : null);
+async function cloudGet(d) {
+  const p = { format: EXT[d.mime], public_id: d.public_id, timestamp: Math.floor(Date.now() / 1000), type: 'authenticated' };
+  const signature = crypto.createHash('sha1').update(Object.entries(p).map(([k, v]) => `${k}=${v}`).join('&') + CLOUD.secret).digest('hex');
+  // Free accounts do not deliver PDFs by address, so the download API is the second way.
+  for (const u of [d.url, `https://api.cloudinary.com/v1_1/${encodeURIComponent(CLOUD.name)}/image/download?${new URLSearchParams({ ...p, api_key: CLOUD.key, signature })}`]) {
+    try { const r = await fetch(u, { signal: AbortSignal.timeout(30000) }); if (r.ok) return Buffer.from(await r.arrayBuffer()); console.error('Cloudinary file not delivered:', r.status, r.headers.get('x-cld-error') || ''); } catch (e) { console.error('Cloudinary file not delivered:', e.message); }
+  }
+  throw new Bad('The document could not be loaded from Cloudinary. Please try again', 502);
+}
 function sniff(b) {
   if (b.length < 12) return null;
   if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
@@ -155,20 +194,26 @@ function sniff(b) {
 }
 async function readDocs(form) {
   const docs = [];
-  for (const kind of Object.keys(KINDS)) {
+  for (const { id: kind, name: label } of await docTypes()) {
     const f = form.get(kind);
     if (!f || typeof f === 'string' || !f.size) continue;
-    if (f.size > MAX_FILE) throw new Bad(`${KINDS[kind]}: file must be smaller than 5 MB`);
+    if (f.size > MAX_FILE) throw new Bad(`${label}: file must be smaller than 5 MB`);
     const buf = Buffer.from(await f.arrayBuffer());
     const type = sniff(buf);
-    if (!type) throw new Bad(`${KINDS[kind]}: only JPG, PNG, WEBP or PDF files are allowed`);
-    docs.push({ kind, mime: type, data: buf });
+    if (!type) throw new Bad(`${label}: only JPG, PNG, WEBP or PDF files are allowed`);
+    docs.push({ kind, label, mime: type, data: buf });
   }
   return docs;
 }
-const addDocs = async (id, docs) => { for (const d of docs) await insert('documents', { student_id: id, ...d }); };
+async function addDocs(id, docs) {
+  for (const { data, ...d } of docs) {
+    const kept = CLOUD_ON ? await cloudPut({ data, mime: d.mime }) : { data };
+    try { await insert('documents', { student_id: id, ...d, ...kept }); } catch (e) { await cloudDrop(kept)?.catch(() => {}); throw e; }
+  }
+}
 async function dropStudent(id) {
-  await col('documents').deleteMany({ student_id: id }); await col('charges').deleteMany({ student_id: id }); await remove('students', id);
+  for (const d of await all('documents', { student_id: id }, { data: 0 })) { await cloudDrop(d); await remove('documents', d.id); }
+  await col('charges').deleteMany({ student_id: id }); await remove('students', id);
 }
 // Saves a student with documents and fees. If any part fails, nothing is left behind.
 async function createStudent(row, docs) {
@@ -252,7 +297,7 @@ const open = {
     clear(); await startSession(req, res); return { ok: true };
   },
   'POST /api/logout': async (req, res) => { const t = cookie(req); if (t) await col('sessions').deleteOne({ _id: sha(t) }); res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; },
-  'GET /api/join/:token': async (req, res, token) => { await joinOk(token); return { hostel: await setting('hostel'), branches: await Promise.all((await all('branches')).sort(byName).map(async (b) => ({ id: b.id, name: b.name, address: b.address, rooms: await offered(b) }))) }; },
+  'GET /api/join/:token': async (req, res, token) => { await joinOk(token); return { hostel: await setting('hostel'), branches: await Promise.all((await all('branches')).sort(byName).map(async (b) => ({ id: b.id, name: b.name, address: b.address, rooms: await offered(b) }))), docs: (await docTypes()).filter((t) => t.own) }; },
   'POST /api/join/:token': async (req, res, token) => {
     await joinOk(token); limit(req, 'join', 40, 60);
     const f = await form(req), b = fields(f);
@@ -295,12 +340,13 @@ const planRow = async (b) => {
 const admin = {
   'GET /api/all': async () => {
     await ensureCharges();
-    const [types, set, branches, plans, students, documents, charges] = await Promise.all([roomTypes(), all('settings'), all('branches'), all('plans'), all('students'), all('documents', {}, { data: 0 }), all('charges')]);
+    const [types, docs, set, branches, plans, students, documents, charges] = await Promise.all([roomTypes(), docTypes(), all('settings'), all('branches'), all('plans'), all('students'), all('documents', {}, { data: 0, url: 0, public_id: 0 }), all('charges')]);
     const get = (k) => set.find((x) => x.id === k)?.value;
     return {
       today: today(),
-      settings: { hostel: get('hostel'), due_day: get('due_day'), join_token: get('join_token') },
+      settings: { hostel: get('hostel'), due_day: get('due_day'), join_token: get('join_token'), storage: CLOUD_ON ? 'Cloudinary' : 'MongoDB' },
       room_types: types,
+      doc_types: docs,
       branches: branches.map((b) => ({ ...b, beds: types.reduce((n, t) => n + (b[t.id] || 0) * t.beds, 0) || b.beds })).sort(byName),
       plans: plans.map((p) => ({ room_type: '', ...p, amount: p.rent + p.mess + p.other })).sort(byName),
       students: students.map((s) => ({ room_type: '', ...s, aadhaar: s.aadhaar && s.aadhaar.slice(-4) })).sort(byName),
@@ -328,6 +374,13 @@ const admin = {
     if (await col('plans').findOne({ room_type: key })) throw new Bad('A fee plan uses this room type. Change or delete that plan first', 409);
     await col('students').updateMany({ room_type: key }, { $set: { room_type: '' } }); await remove('room_types', id); return { ok: true };
   },
+  'POST /api/doc-types': async (req) => {
+    const name = need((await json(req)).name, 'Document name', 60), types = await docTypes();
+    if (types.some((t) => t.name.toLowerCase() === name.toLowerCase())) throw new Bad(`${name} is already in the list`);
+    if (types.length >= BASIC_DOCS.length + MAX_DOC_TYPES) throw new Bad(`You can add at most ${MAX_DOC_TYPES} documents`);
+    return { id: 'd' + await insert('doc_types', { name }), name, own: true };
+  },
+  'DELETE /api/doc-types/:id': async (req, res, id) => { await remove('doc_types', id); return { ok: true }; }, // files already uploaded stay
   'POST /api/plans': async (req) => ({ id: await insert('plans', await planRow(await json(req))) }),
   'PUT /api/plans/:id': async (req, res, id) => { if (!await update('plans', id, await planRow(await json(req)))) throw new Bad('Plan not found', 404); return { ok: true }; },
   'DELETE /api/plans/:id': async (req, res, id) => { await remove('plans', id); await col('students').updateMany({ plan_id: Number(id) }, { $set: { plan_id: null } }); return { ok: true }; },
@@ -363,7 +416,7 @@ const admin = {
     await student(id); const docs = await readDocs(await form(req)); if (!docs.length) throw new Bad('Choose a file');
     await addDocs(Number(id), docs); return { ok: true };
   },
-  'DELETE /api/documents/:id': async (req, res, id) => { await remove('documents', id); return { ok: true }; },
+  'DELETE /api/documents/:id': async (req, res, id) => { const d = await one('documents', id); if (d) { await cloudDrop(d); await remove('documents', id); } return { ok: true }; },
   // Adds the next month in advance, so a fee can be taken early.
   'POST /api/students/:id/advance': async (req, res, id) => {
     const s = await student(id); if (s.status !== 'active') throw new Bad('This student is not active', 409);
@@ -457,6 +510,7 @@ async function handle(req, res) {
     await connect(); if (!await authed(req)) throw new Bad('Please log in first', 401);
     if (priv[1] === 'receipt') return send(TYPES['.html'], await receipt(priv[2]));
     const d = await one('documents', priv[2]); if (!d) throw new Bad('Document not found', 404);
+    if (d.public_id) return send(d.mime, await cloudGet(d));
     return send(d.mime, Buffer.isBuffer(d.data) ? d.data : Buffer.from(d.data.buffer).subarray(0, d.data.position));
   }
   const name = url === '/' ? 'index.html' : /^\/join\/[\w-]+$/.test(url) ? 'join.html' : url.slice(1);

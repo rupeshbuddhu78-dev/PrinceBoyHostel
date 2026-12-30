@@ -7,6 +7,7 @@ Branches, students, a registration link with Aadhaar upload, fee plans and month
 |---|---|
 | `MONGODB_URI` | Connection string from MongoDB Atlas (required) |
 | `MONGODB_PASSWORD` | Optional. Replaces `YOUR_PASSWORD` in `MONGODB_URI`; type it as it is, special characters included |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Where uploaded documents are stored. Without them documents are kept in MongoDB |
 | `DB_NAME` | Database name, default `princeboyhostel` |
 | `TRUST_PROXY` | Set to `1` behind a proxy other than Render |
 
@@ -25,5 +26,6 @@ Install Node.js 22, copy `.env.example` to `.env`, fill in `MONGODB_URI`, then r
 ## Good to know
 - Each branch has a number of single, double and triple rooms, and of any room type the admin adds (Branches > Room types). Every student who is staying takes one bed of their room type; a full type cannot be picked. A new form takes no bed until the student is admitted.
 - To change the admin password, open Settings > Change password. The old password is needed.
-- Aadhaar photos and documents are stored in MongoDB, so they use its storage space.
+- Documents are uploaded to Cloudinary as `authenticated` files and only their address is saved in MongoDB. That address is never sent to a browser: the website shows a file only after login.
+- Under Settings > Documents to upload, the admin can add more documents by name.
 - The fee is added automatically every month. A changed fee applies from the current month; months with a payment do not change.
